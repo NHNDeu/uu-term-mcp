@@ -13,12 +13,15 @@ macOS 版 uuyc-cli（1.0.0）的 `term` 只能打开终端列表界面，没有�
   UU_CLI              uuyc-cli 的完整路径（默认自动找）
   UU_DEFAULT_DEVICE   默认设备的 ID 或名称（默认设备名「穿墙」）
   UU_PYLIB            额外加入 sys.path 的目录（Windows 上 pywinpty 装在别处时用）
+  UU_MAX_OUTPUT       单次命令最多回传的字符数（默认 60000，超出只保留末尾）
 
 命令行自测：
   python server.py --devices
   python server.py --exec "hostname; whoami"
 """
 import base64
+import gzip
+import hashlib
 import json
 import os
 import platform
@@ -40,7 +43,7 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
 PROMPT = re.compile(r"PS\s*[A-Za-z]:\\[^\n]*?>")
 DEVICE_ID = re.compile(r"^[a-z0-9]{16}$")
 MAX_COMMAND = 8000
-MAX_OUTPUT = 30000
+MAX_OUTPUT = int(os.environ.get("UU_MAX_OUTPUT", "60000"))
 
 
 def find_cli():
@@ -177,6 +180,15 @@ class Pty:
             time.sleep(0.1)
         return regex.search(self.text(), start)
 
+    def wait_for_compact(self, regex, timeout, start=0):
+        """在去掉所有空白后的输出里找：ConPTY 会在长行中间插入换行/光标移动。"""
+        end = time.time() + timeout
+        while True:
+            m = regex.search(re.sub(r"\s+", "", self.text()[start:]))
+            if m or self.dead or time.time() >= end:
+                return m
+            time.sleep(0.1)
+
     def close(self):
         try:
             if IS_WIN:
@@ -186,6 +198,37 @@ class Pty:
                 os.close(self.master)
         except Exception:
             pass
+
+
+# 远端 PowerShell 片段。输入：分段拼成 Base64 再 iex；输出：gzip+Base64 后分块、带 md5 校验逐块取回
+REMOTE_SCRIPT = r"""$__o = & {
+%(c)s
+$global:__ec = if ($?) { 0 } else { 1 }
+if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { $global:__ec = $LASTEXITCODE }
+} 2>&1 | Out-String -Width 300
+if ($__o -eq $null) { $__o = '' }
+$__t = 0
+if ($__o.Length -gt %(lim)d) { $__o = $__o.Substring($__o.Length - %(lim)d); $__t = 1 }
+$__ms = New-Object IO.MemoryStream
+$__gz = New-Object IO.Compression.GZipStream($__ms, [IO.Compression.CompressionMode]::Compress)
+$__by = [Text.Encoding]::UTF8.GetBytes($__o)
+$__gz.Write($__by, 0, $__by.Length); $__gz.Close()
+$global:__z = [Convert]::ToBase64String($__ms.ToArray())
+$global:__n = [int][Math]::Ceiling($global:__z.Length / %(cs)d)
+function global:czh($x) { (([Security.Cryptography.MD5]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($x)) | ForEach-Object { $_.ToString('x2') }) -join '').Substring(0, 8) }
+function global:cz($i) { Clear-Host; $c = $global:__z.Substring($i * %(cs)d, [Math]::Min(%(cs)d, $global:__z.Length - $i * %(cs)d)); Write-Output ('<<%(t)s:' + $i + ':' + (czh $c) + ':' + $c + ':%(t)s>>') }
+Clear-Host
+Write-Output ('<<%(t)s:H:' + $global:__ec + ':' + $global:__n + ':' + (czh $global:__z) + ':' + $__t + ':%(t)s>>')
+"""
+INPUT_PIECE = 300      # 每段输入的字符数：整条长命令一次写进 PTY 会卡死，分段 $s+='…' 才可靠
+INPUT_GAP = 0.3        # 段与段之间的间隔（秒）
+OUTPUT_CHUNK = 1200    # 每块回传的 Base64 字符数：太长会被 ConPTY 增量重绘弄丢字符
+CHUNK_TIMEOUT = 20     # 单块等待秒数
+CHUNK_RETRIES = 4      # 单块校验失败的重试次数
+
+
+def md5_8(text):
+    return hashlib.md5(text.encode("ascii")).hexdigest()[:8]
 
 
 def exec_remote(command, device=None, timeout=60):
@@ -202,35 +245,47 @@ def exec_remote(command, device=None, timeout=60):
         if not pty.wait_for(PROMPT, 45):
             banner = pty.text().strip()[-600:]
             raise RuntimeError("没等到远端 PowerShell 提示符（设备离线、本机正被远程控制或 UU 没登录？）。已收到：%s" % banner)
-        # 命令输出整体转成 UTF-8 的 Base64 再回传：远端终端是 VT 流，换行会被光标移动序列吃掉，中文编码也不可靠
-        script = (
-            "$__o = & {\n%(c)s\n"
-            "$global:__ec = if ($?) { 0 } else { 1 }\n"
-            "if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { $global:__ec = $LASTEXITCODE }\n"
-            "} 2>&1 | Out-String -Width 300\n"
-            "$__b = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($__o))\n"
-            "Write-Output ('__UU_'+'B_%(t)s:'+$global:__ec+':'+$__b+':'+'__UU_'+'E_%(t)s')\n" % {"t": token, "c": command}
-        )
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+        # 1) 分段输入：脚本转 UTF-8 Base64（只含 A-Za-z0-9+/=，放进单引号安全），逐段追加到 $__s，最后 iex
+        script = REMOTE_SCRIPT % {"c": command, "t": token, "lim": MAX_OUTPUT, "cs": OUTPUT_CHUNK}
+        encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        pty.write("$__s=''\r")
+        time.sleep(INPUT_GAP)
+        for i in range(0, len(encoded), INPUT_PIECE):
+            pty.write("$__s+='%s'\r" % encoded[i:i + INPUT_PIECE])
+            time.sleep(INPUT_GAP)
         before = len(pty.text())
-        pty.write("powershell -NoProfile -EncodedCommand %s\r\n" % encoded)
-        done_re = re.compile(r"__UU_B_%s:(\d+):([A-Za-z0-9+/=\s]*?):__UU_E_%s" % (token, token))
-        m = pty.wait_for(done_re, timeout, before)
-        timed_out = m is None
-        if m:
-            code = int(m.group(1))
-            body = base64.b64decode(re.sub(r"\s+", "", m.group(2))).decode("utf-8", errors="replace").replace("\r\n", "\n")
-        else:
-            code = None
-            body = "（超时，没有收到完整输出）"
+        pty.write("iex ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__s)))\r")
+        head_re = re.compile(r"<<%s:H:(-?\d+):(\d+):([0-9a-f]{8}):([01]):%s>>" % (token, token))
+        m = pty.wait_for_compact(head_re, timeout, before)
+        if not m:
+            return {"exit_code": None, "timed_out": True, "output": "（超时，没有收到完整输出）"}
+        code, count, total_md5, truncated = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4) == "1"
+
+        # 2) 分块取回：每块先 Clear-Host 再输出，校验 md5，不对就重取
+        chunk_re = re.compile(r"<<%s:(\d+):([0-9a-f]{8}):([A-Za-z0-9+/=]*):%s>>" % (token, token))
+        parts = []
+        for i in range(count):
+            for _attempt in range(CHUNK_RETRIES + 1):
+                before = len(pty.text())
+                pty.write("cz %d\r" % i)
+                hit = pty.wait_for_compact(chunk_re, CHUNK_TIMEOUT, before)
+                if hit and int(hit.group(1)) == i and md5_8(hit.group(3)) == hit.group(2):
+                    parts.append(hit.group(3))
+                    break
+            else:
+                raise RuntimeError("第 %d/%d 块输出多次校验失败，放弃" % (i + 1, count))
+        blob = "".join(parts)
+        if md5_8(blob) != total_md5:
+            raise RuntimeError("输出整体校验失败（各块拼接后 md5 不符）")
+        body = gzip.decompress(base64.b64decode(blob)).decode("utf-8", errors="replace").replace("\r\n", "\n")
         body = body.strip("\n")
-        truncated = len(body) > MAX_OUTPUT
         if truncated:
-            body = "…（前面被截断）\n" + body[-MAX_OUTPUT:]
-        return {"exit_code": code, "timed_out": timed_out, "output": body}
+            body = "…（前面被截断，只保留最后 %d 字符）\n" % MAX_OUTPUT + body
+        return {"exit_code": code, "timed_out": False, "output": body}
     finally:
         try:
-            pty.write("exit\r\n")
+            pty.write("exit\r")
         except Exception:
             pass
         pty.close()
